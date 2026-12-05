@@ -71,6 +71,69 @@ class TestQtWindow:
         assert self._window.beam_model.count() > 0
         assert self._window.ct_table.count() > 0
 
+    def test_output_preview_updates_with_base_path_and_field_selection(self):
+        from dicomexport.gui.qt_app import MainWindow
+
+        window = MainWindow(find_config_dir(DEFAULTS_DIR))
+        window.output_base.setText(str(Path("results") / "plan.v2.dcm"))
+        assert window.field_nr.text() == "All fields"
+        assert window.output_preview.text() == "One file per field, e.g. plan.v2_field01.txt, plan.v2_field02.txt"
+
+        window.field_nr.setValue(7)
+        assert window.output_preview.text() == "Writes plan.v2_field07.txt"
+        window.output_base.setText("other")
+        assert window.output_preview.text() == "Writes other_field07.txt"
+        window.output_base.clear()
+        assert window.output_preview.text() == "Enter a base path for the TOPAS files."
+
+    def test_advanced_options_match_cli_defaults(self):
+        from dicomexport.parser_main import create_parser
+        from dicomexport.parser_topas_options import options_from_args
+
+        defaults = options_from_args(create_parser().parse_args([]))
+        window = self._window
+        assert not window.timefeature.isChecked()
+        assert defaults.spot_mode == "sources"
+        assert window.batches.isEnabled()
+        assert window.batches.value() == defaults.n_batches
+        assert window.nr_threads.value() == defaults.nr_threads
+        assert window.dose_cube_bits.currentData() == (16 if defaults.dose_cube_16bit else 32)
+        assert window.dlet.isChecked() == defaults.dlet
+        assert window.tlet.isChecked() == defaults.tlet
+
+    @pytest.mark.parametrize("timefeature", [False, True])
+    def test_advanced_options_are_passed_to_export(self, timefeature, tmp_path, monkeypatch):
+        from dicomexport.gui import qt_app
+        from dicomexport.parser_main import create_parser
+        from dicomexport.parser_topas_options import options_from_args
+
+        worker = Mock()
+        monkeypatch.setattr(qt_app, "ExportWorker", worker)
+        window = qt_app.MainWindow(find_config_dir(DEFAULTS_DIR))
+        window.study_dir.setText(str(tmp_path))
+        window.batches.setValue(3)
+        window.timefeature.click()
+        assert not window.batches.isEnabled()
+        window.timefeature.click()
+        assert window.batches.isEnabled()
+        assert window.batches.value() == 3
+        window.timefeature.setChecked(timefeature)
+        window.nr_threads.setValue(-1)
+        dose_bits = 16 if timefeature else 32
+        window.dose_cube_bits.setCurrentIndex(window.dose_cube_bits.findData(dose_bits))
+        window.dlet.setChecked(not timefeature)
+        window.tlet.setChecked(timefeature)
+
+        window.btn_run.click()
+        args = worker.call_args.args[0]
+        options = options_from_args(create_parser().parse_args(args))
+        assert options.spot_mode == ("timefeature" if timefeature else "sources")
+        assert options.batches == (None if timefeature else 3)
+        assert options.nr_threads == -1
+        assert options.dose_cube_16bit == (dose_bits == 16)
+        assert options.dlet is not timefeature
+        assert options.tlet is timefeature
+
     @pytest.mark.parametrize(
         "entry, mantissa, exponent, expected",
         [

@@ -18,6 +18,11 @@ from dicomexport.topas_export_options import DEFAULTS, TopasExportOptions
 logger = logging.getLogger(__name__)
 
 
+def study_output_path(base_path: Path, label: str) -> Path:
+    """Return the TOPAS input path for a field in a study export."""
+    return base_path.with_name(f"{base_path.stem}_{label}.txt")
+
+
 def export_study_topas(ct: CTModel, rs: RTStruct, plan: Plan, output_base_path: Path,
                        field_nr: int = 0, dose_path: Optional[Path] = None,
                        opts: TopasExportOptions = DEFAULTS,
@@ -85,9 +90,7 @@ def _export_study_field_topas(ct: CTModel, rs: RTStruct, fld: Field, bm: Optiona
     # The input file and the dose cube TOPAS writes share one name: topas_field03.txt writes
     # topas_field03.dcm (issue #96). The dose path has no directory and no suffix: TOPAS adds
     # the suffix and writes it where it runs.
-    if output_base_path is None:
-        output_base_path = Path("topas.txt")
-    stem = f"{output_base_path.stem}_{fld.label}"
+    output_path = study_output_path(output_base_path or Path("topas.txt"), fld.label)
 
     nstat_scale = TopasPlan.calculate_scaling_factor(fld, opts.nstat)
 
@@ -122,7 +125,7 @@ def _export_study_field_topas(ct: CTModel, rs: RTStruct, fld: Field, bm: Optiona
     if not use_sources:
         lines.append(TopasText.field_beam_timefeature(topas_version=opts.topas_version))
     lines.append(TopasText.scorer_setup_dicom(
-        topas_output_path=stem,
+        topas_output_path=output_path.stem,
         dose_cube_16bit=opts.dose_cube_16bit, dlet=opts.dlet, tlet=opts.tlet))
 
     # For now, if no beam model is provided, spots and info are not shown.
@@ -146,7 +149,6 @@ def _export_study_field_topas(ct: CTModel, rs: RTStruct, fld: Field, bm: Optiona
         logger.warning(
             "No beam model provided. Limited conversion, TODO: fix this in the future.")
 
-    output_path = output_base_path.with_name(f"{stem}.txt")
     output_path.write_text(topas_string, encoding="utf-8", newline="")
     logger.info(
         f"Wrote Topas geometry file for field {fld.number}: {output_path.resolve()}")

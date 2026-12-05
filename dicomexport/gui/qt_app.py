@@ -10,9 +10,12 @@ from PyQt6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox
 from dicomexport.__version__ import __version__
 from dicomexport.beam_model import read_bmodpos
 from dicomexport.config import ConfigError
+from dicomexport.export_study_topas import study_output_path
 from dicomexport.gui.utils import by_name, gui_config
 from dicomexport.main import main as dicomexport_main
+from dicomexport.model_plan import field_label
 from dicomexport.parser_main import create_parser
+from dicomexport.parser_topas_options import options_from_args
 
 if getattr(sys, "frozen", False):
     UI_FILE = Path(sys._MEIPASS) / "dicomexport" / "gui" / "main_window.ui"
@@ -108,21 +111,48 @@ class MainWindow(QMainWindow):
         self.log_output.append(f"Configuration directory: {self._cfg}")
 
         # Populate defaults from the parser (single source of truth)
-        _p = create_parser()
-        self.field_nr.setValue(_p.get_default("field_nr"))
+        defaults = create_parser().parse_args([])
+        options = options_from_args(defaults)
+        self.field_nr.setValue(defaults.field_nr)
         self.nstat.textChanged.connect(self._update_nstat_preview)
         self.nstat.editingFinished.connect(self._normalize_nstat_input)
-        mantissa, exponent = _scientific_parts(_p.get_default("nstat"))
+        mantissa, exponent = _scientific_parts(options.nstat)
         self.nstat.setText(f"{mantissa}e{exponent}")
-        self.output_base.setText(str(_p.get_default("output_base_path")))
+        self.output_base.setText(str(defaults.output_base_path))
+        self.output_base.textChanged.connect(self._update_output_preview)
+        self.field_nr.valueChanged.connect(self._update_output_preview)
+        self._update_output_preview()
+        self.timefeature.setChecked(options.spot_mode == "timefeature")
+        self.batches.setValue(options.n_batches)
+        self.batches.setDisabled(self.timefeature.isChecked())
+        self.timefeature.toggled.connect(self.batches.setDisabled)
+        self.nr_threads.setValue(options.nr_threads)
+        self.nr_threads.valueChanged.connect(self._update_thread_hint)
+        self._update_thread_hint(self.nr_threads.value())
+        self.dose_cube_bits.addItem("32-bit", 32)
+        self.dose_cube_bits.addItem("16-bit", 16)
+        self.dose_cube_bits.setCurrentIndex(self.dose_cube_bits.findData(16 if options.dose_cube_16bit else 32))
+        self.dlet.setChecked(options.dlet)
+        self.tlet.setChecked(options.tlet)
 
         self.beam_model.currentIndexChanged.connect(self._on_beam_model_changed)
         self._on_beam_model_changed()  # populate position for the initial selection
 
         self.btn_study_dir.clicked.connect(self._browse_study_dir)
         self.btn_run.clicked.connect(self._run_export)
+        self.action_about.triggered.connect(self._show_about)
 
         self._worker = None
+
+    def _show_about(self):
+        QMessageBox.about(
+            self,
+            "About DICOM Export",
+            f"<p><b>DICOM Export</b><br>Version {__version__}</p>"
+            "<p>Exports DICOM proton therapy studies to TOPAS input files.</p>"
+            "<p>Developed by Niels Bassler<br>Danish Centre for Particle Therapy (DCPT)</p>"
+            '<p>MIT license · <a href="https://github.com/nbassler/dicomexport">Project on GitHub</a></p>',
+        )
 
     def _on_beam_model_changed(self):
         bm_path = self._beam_models.get(self.beam_model.currentText())
@@ -134,6 +164,34 @@ class MainWindow(QMainWindow):
         path = QFileDialog.getExistingDirectory(self, "Select study directory")
         if path:
             self.study_dir.setText(path)
+
+    def _update_output_preview(self):
+        text = self.output_base.text()
+        base_path = Path(text)
+        if not text.strip() or not base_path.name:
+            self.output_preview.setText("Enter a base path for the TOPAS files.")
+            return
+
+        field_number = self.field_nr.value()
+        if field_number:
+            filename = study_output_path(base_path, field_label(field_number)).name
+            preview = f"Writes {filename}"
+        else:
+            first = study_output_path(base_path, field_label(1)).name
+            second = study_output_path(base_path, field_label(2)).name
+            preview = f"One file per field, e.g. {first}, {second}"
+        self.output_preview.setText(preview)
+
+    def _update_thread_hint(self, count: int):
+        if count == 0:
+            hint = "All cores"
+        elif count == -1:
+            hint = "All but one core"
+        elif count < 0:
+            hint = f"All but {-count:,} cores"
+        else:
+            hint = ""
+        self.nr_threads_hint.setText(hint)
 
     def _update_nstat_preview(self, text: str):
         try:
@@ -174,6 +232,7 @@ class MainWindow(QMainWindow):
             self.nstat.setFocus()
             return
 
+        timefeature = self.timefeature.isChecked()
         args = [
             study_dir,
             self.output_base.text(),
@@ -183,7 +242,17 @@ class MainWindow(QMainWindow):
             "-p", str(self.bm_position.value()),
             "-f", str(self.field_nr.value()),
             "-N", str(nstat),
+            "--spot-mode", "timefeature" if timefeature else "sources",
+            "--threads", str(self.nr_threads.value()),
         ]
+        if not timefeature:
+            args.extend(("--batches", str(self.batches.value())))
+        if self.dose_cube_bits.currentData() == 16:
+            args.append("--dose-cube-16bit")
+        if self.dlet.isChecked():
+            args.append("--dlet")
+        if self.tlet.isChecked():
+            args.append("--tlet")
 
         self.log_output.clear()
         self.btn_run.setEnabled(False)
