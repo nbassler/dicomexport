@@ -266,6 +266,11 @@ class Layer:
         return "\n".join(lines)
 
 
+def field_label(beam_number: int) -> str:
+    """Return the file label for a DICOM BeamNumber, such as 'field03'."""
+    return f"field{beam_number:02d}"
+
+
 @dataclass
 class Field:
     """A field consisting of multiple energy layers."""
@@ -303,7 +308,7 @@ class Field:
     @property
     def label(self) -> str:
         """'field03', as used in every output file name: the zero-padded BeamNumber."""
-        return f"field{self.number:02d}"
+        return field_label(self.number)
 
     range_shifter: Optional[RangeShifter] = None  # optional range shifter data
 

@@ -140,14 +140,20 @@ def main(args=None) -> int:
             ("BEAM_MODEL", str(bm_path)),
             ("RANGE_SHIFTER_CATALOG", rs_catalog.source),
         ]
-        export_study_topas(ct, rs, pn,
-                           parsed_args.output_base_path,
-                           field_nr=parsed_args.field_nr,
-                           dose_path=rd_path,
-                           opts=opts,
-                           sources=sources,
-                           includes=includes,
-                           material_overrides=material_overrides)
+        # The exporter refuses fields TOPAS cannot run, such as a spot with more histories
+        # in one run than TOPAS can count (issue #140): exit code 2, as for the checks above.
+        try:
+            export_study_topas(ct, rs, pn,
+                               parsed_args.output_base_path,
+                               field_nr=parsed_args.field_nr,
+                               dose_path=rd_path,
+                               opts=opts,
+                               sources=sources,
+                               includes=includes,
+                               material_overrides=material_overrides)
+        except ValueError as e:
+            logger.error("%s", e)
+            return 2
     elif parsed_args.export_fmt == 'mcpl':
         logger.error(
             "MCPL export is not implemented in the study CLI. Use the plan export "

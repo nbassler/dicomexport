@@ -281,3 +281,34 @@ def test_coarse_rounding_per_batch_warns(tmp_path, caplog):
 def test_no_spot_left_per_batch_names_batches(tmp_path):
     with pytest.raises(ValueError, match="lower --batches"):
         plan_export.main([PLAN, str(tmp_path / "p.txt"), "-b", BEAM_MODEL, "-N", "1000"])
+
+
+# temp_sobp_10x10's largest spot carries about 1.2e-3 of the field's primaries, so it passes
+# TOPAS's 32-bit NumberOfHistoriesInRun at -N 2e12 in one run (issue #140).
+def test_too_many_histories_per_run_names_the_batches_needed(tmp_path):
+    with pytest.raises(ValueError, match=r"more than TOPAS can count in one run.*--batches to at least 23\."):
+        plan_export.main([PLAN, str(tmp_path / "p.txt"), "-b", BEAM_MODEL, "-N", "40000000000000"])
+    assert not list(tmp_path.iterdir())
+
+
+def test_enough_batches_keep_every_run_within_topas_limit(tmp_path):
+    from dicomexport.export_plan_topas import MAX_HISTORIES_PER_RUN
+    assert plan_export.main([PLAN, str(tmp_path / "p.txt"), "-b", BEAM_MODEL, "-N", "40000000000000",
+                             "--batches", "23"]) == 0
+    sources = _sources((tmp_path / "p_field01.txt").read_text())
+    histories = [int(v) for k, v in sources.items() if k.endswith("/NumberOfHistoriesInRun")]
+    assert max(histories) <= MAX_HISTORIES_PER_RUN < 23 * max(histories)
+
+
+def test_too_many_histories_per_spot_in_timefeature_mode_suggests_sources(tmp_path):
+    with pytest.raises(ValueError, match="use --spot-mode sources with --batches 2 or more"):
+        plan_export.main([PLAN, str(tmp_path / "p.txt"), "-b", BEAM_MODEL, "-N", "2000000000000",
+                          "--spot-mode", "timefeature"])
+
+
+def test_study_export_refuses_too_many_histories_per_run(tmp_path, caplog):
+    with caplog.at_level(logging.ERROR):
+        assert study.main(["-b", BEAM_MODEL, "-s", SPR_TABLE, "-N", "1000000000000000", "--batches", "1",
+                           STUDY, str(tmp_path / "topas.txt")]) == 2
+    assert "more than TOPAS can count in one run" in caplog.text
+    assert not list(tmp_path.glob("topas_field*.txt"))
