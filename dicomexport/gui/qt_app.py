@@ -1,4 +1,6 @@
+import re
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from PyQt6 import uic
@@ -16,6 +18,32 @@ if getattr(sys, "frozen", False):
     UI_FILE = Path(sys._MEIPASS) / "dicomexport" / "gui" / "main_window.ui"
 else:
     UI_FILE = Path(__file__).parent / "main_window.ui"
+
+# Keep the target within the range where the exporter can represent every integer
+# as a float during scaling. TOPAS's per-spot history limit is separate.
+MAX_TARGET_PROTONS = 2 ** 53
+
+
+def _parse_target_protons(text: str) -> int:
+    text = text.strip()
+    if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text):
+        raise ValueError("Enter a whole number or use scientific notation such as 2.5e9.")
+    try:
+        count = Decimal(text)
+    except InvalidOperation as error:
+        raise ValueError("Target proton count is out of range.") from error
+    if count < 1_000:
+        raise ValueError("Enter at least 1,000 protons.")
+    if count > MAX_TARGET_PROTONS:
+        raise ValueError("Target proton count is too large.")
+    if count != count.to_integral_value():
+        raise ValueError("Enter a whole number of protons.")
+    return int(count)
+
+
+def _scientific_parts(count: int) -> tuple[str, int]:
+    mantissa, exponent = format(Decimal(count), "E").split("E")
+    return mantissa.rstrip("0").rstrip("."), int(exponent)
 
 
 class ExportWorker(QThread):
@@ -82,7 +110,10 @@ class MainWindow(QMainWindow):
         # Populate defaults from the parser (single source of truth)
         _p = create_parser()
         self.field_nr.setValue(_p.get_default("field_nr"))
-        self.nstat.setValue(_p.get_default("nstat"))
+        self.nstat.textChanged.connect(self._update_nstat_preview)
+        self.nstat.editingFinished.connect(self._normalize_nstat_input)
+        mantissa, exponent = _scientific_parts(_p.get_default("nstat"))
+        self.nstat.setText(f"{mantissa}e{exponent}")
         self.output_base.setText(str(_p.get_default("output_base_path")))
 
         self.beam_model.currentIndexChanged.connect(self._on_beam_model_changed)
@@ -104,6 +135,26 @@ class MainWindow(QMainWindow):
         if path:
             self.study_dir.setText(path)
 
+    def _update_nstat_preview(self, text: str):
+        try:
+            count = _parse_target_protons(text)
+        except ValueError as error:
+            self.nstat_preview.setText(str(error))
+        else:
+            mantissa, exponent = _scientific_parts(count)
+            self.nstat_preview.setText(f"{mantissa} × 10<sup>{exponent}</sup> protons per field")
+
+    def _normalize_nstat_input(self):
+        text = self.nstat.text()
+        try:
+            count = _parse_target_protons(text)
+        except ValueError:
+            return
+        mantissa, exponent = _scientific_parts(count)
+        normalized = f"{mantissa}e{exponent}"
+        if normalized != text:
+            self.nstat.setText(normalized)
+
     def _run_export(self):
         study_dir = self.study_dir.text().strip()
         if not study_dir:
@@ -116,6 +167,13 @@ class MainWindow(QMainWindow):
             self.log_output.append("ERROR: Please select a beam model and a CT-number-to-material table.")
             return
 
+        try:
+            nstat = _parse_target_protons(self.nstat.text())
+        except ValueError as error:
+            self.log_output.append(f"ERROR: {error}")
+            self.nstat.setFocus()
+            return
+
         args = [
             study_dir,
             self.output_base.text(),
@@ -124,7 +182,7 @@ class MainWindow(QMainWindow):
             "--config-dir", str(self._cfg.path),
             "-p", str(self.bm_position.value()),
             "-f", str(self.field_nr.value()),
-            "-N", str(self.nstat.value()),
+            "-N", str(nstat),
         ]
 
         self.log_output.clear()

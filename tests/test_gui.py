@@ -1,5 +1,6 @@
 import os
 import shutil
+from decimal import Decimal
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Any, ClassVar
@@ -69,6 +70,56 @@ class TestQtWindow:
     def test_comboboxes_populated(self):
         assert self._window.beam_model.count() > 0
         assert self._window.ct_table.count() > 0
+
+    @pytest.mark.parametrize(
+        "entry, mantissa, exponent, expected",
+        [
+            ("2.5e9", "2.5", 9, 2_500_000_000),
+            ("10000000000", "1", 10, 10_000_000_000),
+            ("10000000001", "1.0000000001", 10, 10_000_000_001),
+        ],
+    )
+    def test_target_protons_preview_and_export(self, entry, mantissa, exponent, expected, tmp_path, monkeypatch):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+
+        from dicomexport.gui import qt_app
+        from dicomexport.parser_main import create_parser
+
+        worker = Mock()
+        monkeypatch.setattr(qt_app, "ExportWorker", worker)
+        window = qt_app.MainWindow(find_config_dir(DEFAULTS_DIR))
+        window.study_dir.setText(str(tmp_path))
+        assert Decimal(window.nstat.text()) == create_parser().get_default("nstat")
+
+        window.show()
+        window.activateWindow()
+        self._app.processEvents()
+        window.nstat.setFocus()
+        assert window.nstat.hasFocus()
+        window.nstat.selectAll()
+        QTest.keyClicks(window.nstat, entry)
+        assert window.nstat_preview.text() == f"{mantissa} × 10<sup>{exponent}</sup> protons per field"
+        QTest.keyClick(window.nstat, Qt.Key.Key_Tab)
+        assert window.nstat.text() == f"{mantissa}e{exponent}"
+        window.btn_run.click()
+        args = worker.call_args.args[0]
+        assert args[args.index("-N") + 1] == str(expected)
+        window.close()
+
+    @pytest.mark.parametrize("entry", ["2.5e", "1000.00000000000001", "1e1000000"])
+    def test_invalid_target_protons_blocks_export(self, entry, tmp_path, monkeypatch):
+        from dicomexport.gui import qt_app
+
+        worker = Mock()
+        monkeypatch.setattr(qt_app, "ExportWorker", worker)
+        window = qt_app.MainWindow(find_config_dir(DEFAULTS_DIR))
+        window.study_dir.setText(str(tmp_path))
+        window.nstat.setText(entry)
+        window.btn_run.click()
+
+        worker.assert_not_called()
+        assert f"ERROR: {window.nstat_preview.text()}" in window.log_output.toPlainText()
 
     def test_export_requires_an_explicit_choice_for_ambiguous_files(self, site_config, monkeypatch):
         from dicomexport.gui import qt_app
