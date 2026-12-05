@@ -2,6 +2,7 @@ import re
 import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Optional
 
 from PyQt6 import uic
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -16,6 +17,7 @@ from dicomexport.main import main as dicomexport_main
 from dicomexport.model_plan import field_label
 from dicomexport.parser_main import create_parser
 from dicomexport.parser_topas_options import options_from_args
+from dicomexport.topas_export_options import SPOT_MODES
 
 if getattr(sys, "frozen", False):
     UI_FILE = Path(sys._MEIPASS) / "dicomexport" / "gui" / "main_window.ui"
@@ -23,8 +25,16 @@ else:
     UI_FILE = Path(__file__).parent / "main_window.ui"
 
 # Keep the target within the range where the exporter can represent every integer
-# as a float during scaling. TOPAS's per-spot history limit is separate.
+# as a float during scaling. TOPAS's 32-bit limit applies per spot and per run, so it
+# depends on the plan and the batches; the exporter checks it (issue #140).
 MAX_TARGET_PROTONS = 2 ** 53
+
+# Dropdown text per --spot-mode value. timefeature merges every scorer after every spot,
+# which usually makes it much slower than sources (issue #88).
+SPOT_MODE_LABELS = {"sources": "sources", "timefeature": "timefeature (slower)"}
+
+# Text colour of a hint label that reports invalid input.
+ERROR_STYLE = "color: #b00020;"
 
 
 def _parse_target_protons(text: str) -> int:
@@ -42,6 +52,11 @@ def _parse_target_protons(text: str) -> int:
     if count != count.to_integral_value():
         raise ValueError("Enter a whole number of protons.")
     return int(count)
+
+
+def _set_hint(label, text: str, error: bool = False) -> None:
+    label.setText(text)
+    label.setStyleSheet(ERROR_STYLE if error else "")
 
 
 def _scientific_parts(count: int) -> tuple[str, int]:
@@ -122,10 +137,12 @@ class MainWindow(QMainWindow):
         self.output_base.textChanged.connect(self._update_output_preview)
         self.field_nr.valueChanged.connect(self._update_output_preview)
         self._update_output_preview()
-        self.timefeature.setChecked(options.spot_mode == "timefeature")
+        for mode in SPOT_MODES:
+            self.spot_mode.addItem(SPOT_MODE_LABELS.get(mode, mode), mode)
+        self.spot_mode.setCurrentIndex(self.spot_mode.findData(options.spot_mode))
         self.batches.setValue(options.n_batches)
-        self.batches.setDisabled(self.timefeature.isChecked())
-        self.timefeature.toggled.connect(self.batches.setDisabled)
+        self.spot_mode.currentIndexChanged.connect(self._on_spot_mode_changed)
+        self._on_spot_mode_changed()
         self.nr_threads.setValue(options.nr_threads)
         self.nr_threads.valueChanged.connect(self._update_thread_hint)
         self._update_thread_hint(self.nr_threads.value())
@@ -165,11 +182,25 @@ class MainWindow(QMainWindow):
         if path:
             self.study_dir.setText(path)
 
+    def _on_spot_mode_changed(self):
+        # dicomexport refuses batches > 1 in timefeature mode, which runs one spot per run.
+        self.batches.setEnabled(self.spot_mode.currentData() == "sources")
+
+    def _output_base_path(self) -> Optional[Path]:
+        """The output base path, or None if no TOPAS file name can be made from it."""
+        text = self.output_base.text().strip()
+        if not text:
+            return None
+        try:
+            study_output_path(Path(text), field_label(1))
+        except ValueError:  # no file name in it, such as "."
+            return None
+        return Path(text)
+
     def _update_output_preview(self):
-        text = self.output_base.text()
-        base_path = Path(text)
-        if not text.strip() or not base_path.name:
-            self.output_preview.setText("Enter a base path for the TOPAS files.")
+        base_path = self._output_base_path()
+        if base_path is None:
+            _set_hint(self.output_preview, "Enter a base path for the TOPAS files.", error=True)
             return
 
         field_number = self.field_nr.value()
@@ -180,7 +211,7 @@ class MainWindow(QMainWindow):
             first = study_output_path(base_path, field_label(1)).name
             second = study_output_path(base_path, field_label(2)).name
             preview = f"One file per field, e.g. {first}, {second}"
-        self.output_preview.setText(preview)
+        _set_hint(self.output_preview, preview)
 
     def _update_thread_hint(self, count: int):
         if count == 0:
@@ -189,18 +220,20 @@ class MainWindow(QMainWindow):
             hint = "All but one core"
         elif count < 0:
             hint = f"All but {-count:,} cores"
+        elif count == 1:
+            hint = "1 thread"
         else:
-            hint = ""
+            hint = f"{count:,} threads"
         self.nr_threads_hint.setText(hint)
 
     def _update_nstat_preview(self, text: str):
         try:
             count = _parse_target_protons(text)
         except ValueError as error:
-            self.nstat_preview.setText(str(error))
+            _set_hint(self.nstat_preview, str(error), error=True)
         else:
             mantissa, exponent = _scientific_parts(count)
-            self.nstat_preview.setText(f"{mantissa} × 10<sup>{exponent}</sup> protons per field")
+            _set_hint(self.nstat_preview, f"{mantissa} × 10<sup>{exponent}</sup> protons per field")
 
     def _normalize_nstat_input(self):
         text = self.nstat.text()
@@ -225,6 +258,12 @@ class MainWindow(QMainWindow):
             self.log_output.append("ERROR: Please select a beam model and a CT-number-to-material table.")
             return
 
+        output_base = self._output_base_path()
+        if output_base is None:
+            self.log_output.append("ERROR: Enter a base path for the TOPAS files.")
+            self.output_base.setFocus()
+            return
+
         try:
             nstat = _parse_target_protons(self.nstat.text())
         except ValueError as error:
@@ -232,20 +271,20 @@ class MainWindow(QMainWindow):
             self.nstat.setFocus()
             return
 
-        timefeature = self.timefeature.isChecked()
+        spot_mode = self.spot_mode.currentData()
         args = [
             study_dir,
-            self.output_base.text(),
+            str(output_base),
             "-b", str(beam_model),
             "-s", str(ct_table),
             "--config-dir", str(self._cfg.path),
             "-p", str(self.bm_position.value()),
             "-f", str(self.field_nr.value()),
             "-N", str(nstat),
-            "--spot-mode", "timefeature" if timefeature else "sources",
+            "--spot-mode", spot_mode,
             "--threads", str(self.nr_threads.value()),
         ]
-        if not timefeature:
+        if spot_mode == "sources":
             args.extend(("--batches", str(self.batches.value())))
         if self.dose_cube_bits.currentData() == 16:
             args.append("--dose-cube-16bit")

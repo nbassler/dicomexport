@@ -97,6 +97,8 @@ def _export_study_field_topas(ct: CTModel, rs: RTStruct, fld: Field, bm: Optiona
     lines = []
     # Every spot's beam parameters, built once and used by every section below.
     table = TopasPlan.spot_table(fld, bm, opts.nstat, opts.beam_direction) if bm else None
+    if table is not None:
+        TopasPlan.check_histories_per_run(fld, table, opts)
 
     lines.append(TopasPlan.header(fld, table, opts, nstat_scale))
     source_lines = [*(sources or ()), *TopasText.include_sources(includes or ()),

@@ -1,4 +1,5 @@
 import logging
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -14,6 +15,10 @@ logger = logging.getLogger(__name__)
 # Warn when rounding the spot weights to whole histories changes them by more than this
 # fraction of all primaries, summed over the spots (issue #121).
 MAX_ROUNDING_CHANGE = 0.01
+
+# TOPAS reads NumberOfHistoriesInRun as a 32-bit signed integer (G4int), per spot and per run.
+# Above this the value wraps or fails to parse, so the export refuses it (issue #140).
+MAX_HISTORIES_PER_RUN = 2**31 - 1
 
 
 @dataclass(frozen=True)
@@ -58,6 +63,7 @@ class TopasPlan:
 
         # Every spot's beam parameters, built once and used by every section below.
         table = TopasPlan.spot_table(myfield, bm, opts.nstat, opts.beam_direction)
+        TopasPlan.check_histories_per_run(myfield, table, opts)
 
         # build output lines instead of writing to file
         lines = []
@@ -240,6 +246,29 @@ class TopasPlan:
         time feature's histories. Each spot then runs ``batches`` times this many.
         """
         return np.array([int(f"{w / batches:.0f}") for w in t.weight], dtype=np.int64)
+
+    @staticmethod
+    def check_histories_per_run(myfield: Field, t: "SpotTable", opts: TopasExportOptions) -> None:
+        """Raise ValueError if a spot needs more histories in one run than TOPAS can count.
+
+        The limit applies per spot and per run, in both spot modes, so it limits -N only
+        through the largest spot weight; more batches split it across runs.
+        """
+        if t.n_spots == 0:
+            return
+        batches = opts.n_batches
+        largest = int(TopasPlan.spot_histories(t, batches).max())
+        if largest <= MAX_HISTORIES_PER_RUN:
+            return
+        needed = math.ceil(float(t.weight.max()) / MAX_HISTORIES_PER_RUN)
+        per_run = " per batch" if batches > 1 else ""
+        if opts.spot_mode == "sources":
+            remedy = f"Lower -N or raise --batches to at least {needed}."
+        else:
+            remedy = f"Lower -N, or use --spot-mode sources with --batches {needed} or more."
+        raise ValueError(
+            f"Field {myfield.number}: the largest spot gets {largest} histories{per_run} at -N "
+            f"{opts.nstat}, more than TOPAS can count in one run ({MAX_HISTORIES_PER_RUN}). {remedy}")
 
     @staticmethod
     def sources_string(myfield: Field, bm: BeamModel, nstat: int = DEFAULTS.nstat,
